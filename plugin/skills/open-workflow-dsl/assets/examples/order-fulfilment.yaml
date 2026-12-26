@@ -1,0 +1,258 @@
+# Example: order fulfilment with payment callback, parallel notifications, per-line stock reservation,
+# compensation, and a subflow. Exercises call/openapi/http, set, switch, for, fork, listen, try/catch/retry,
+# raise, emit, run.workflow, extensions, catalogs, schedule.on, timeouts, and schemas.
+document:
+  dsl: '1.0.3'
+  namespace: commerce
+  name: order-fulfilment
+  version: '1.0.0'
+  title: Order fulfilment
+  summary: |
+    ## Purpose
+    Reserve stock, take payment, and ship an order. Compensates reservations when payment fails.
+    ## Trigger
+    Event `com.example.orders.placed.v1` (one instance per order).
+    ## Consumes
+    - `com.example.payments.settled.v1` correlated on `data.orderId`
+    ## Emits
+    - `com.example.orders.fulfilled.v1`, `com.example.orders.rejected.v1`
+    ## Requires
+    - secrets: `stockApiToken` (bearer token), `paymentsOAuth2` (full OAuth2 client configuration)
+    - catalog `global` for the `log` function
+  tags:
+    owner: commerce-platform
+
+schedule:
+  on:
+    one:
+      with:
+        type: com.example.orders.placed.v1
+
+input:
+  schema:
+    format: json
+    document:
+      type: array
+      minItems: 1
+      items:
+        type: object
+        required: [ orderId, customerId, lines ]
+        properties:
+          orderId: { type: string }
+          customerId: { type: string }
+          currency: { type: string, default: EUR }
+          lines:
+            type: array
+            items:
+              type: object
+              required: [ sku, quantity, price ]
+              properties:
+                sku: { type: string }
+                quantity: { type: integer, minimum: 1 }
+                price: { type: number }
+  from: ${ .[0] }
+
+use:
+  secrets: [ stockApiToken, paymentsOAuth2 ]
+  catalogs:
+    global:
+      endpoint:
+        uri: https://github.com/serverlessworkflow/catalog
+  authentications:
+    stockApi:
+      bearer:
+        use: stockApiToken
+    payments:
+      oauth2:
+        use: paymentsOAuth2        # secret holds authority, grant, client id/secret, scopes
+  retries:
+    transient:
+      delay: { seconds: 2 }
+      backoff: { exponential: {} }
+      jitter: { from: { milliseconds: 100 }, to: { milliseconds: 800 } }
+      limit: { attempt: { count: 5 }, duration: { minutes: 3 } }
+  timeouts:
+    external: { after: { seconds: 20 } }
+    paymentWindow: { after: { hours: 24 } }
+  errors:
+    orderRejected:
+      type: https://shop.example.com/errors/order-rejected
+      status: 409
+      title: Order rejected
+  extensions:
+    - auditCalls:
+        extend: call
+        when: ${ $task.call == "http" or $task.call == "openapi" }
+        after:
+          - logCall:
+              call: log:1.0.0@global
+              with:
+                message: ${ "Called \($task.reference)" }
+
+do:
+  - initialise:
+      set:
+        order: ${ . }
+        total: ${ [ .lines[] | .price * .quantity ] | add }
+      export:
+        as: '${ $context + { order: .order, total: .total, reservations: [] } }'
+
+  - reserveStock:
+      for:
+        each: line
+        in: ${ .order.lines }
+      do:
+        - reserveLine:
+            try:
+              - callStock:
+                  call: http
+                  with:
+                    method: post
+                    endpoint:
+                      uri: https://stock.example.com/v1/reservations
+                      authentication: { use: stockApi }
+                    headers:
+                      Idempotency-Key: '${ $workflow.id + ":" + $line.sku }'
+                    body:
+                      sku: ${ $line.sku }
+                      quantity: ${ $line.quantity }
+                      orderId: ${ $context.order.orderId }
+                  timeout: external
+                  export:
+                    as: '${ $context + { reservations: ($context.reservations + [ .reservationId ]) } }'
+            catch:
+              errors:
+                with: { type: https://open-workflow-specification.org/spec/1.0.0/errors/communication }
+              when: ${ $error.status >= 500 or $error.status == 429 }
+              retry: transient
+
+  - requestPayment:
+      call: openapi
+      with:
+        document:
+          endpoint: https://payments.example.com/openapi/v2.json
+        operationId: createPaymentRequest
+        parameters:
+          orderId: ${ $context.order.orderId }
+          amount: ${ $context.total }
+          currency: ${ $context.order.currency // "EUR" }
+        authentication: { use: payments }
+      timeout: external
+      export:
+        as: '${ $context + { paymentRequestId: .id } }'
+
+  - awaitPayment:
+      try:
+        - waitForSettlement:
+            listen:
+              to:
+                one:
+                  with:
+                    type: com.example.payments.settled.v1
+                  correlate:
+                    orderId:
+                      from: ${ .orderId }
+                      expect: ${ $context.order.orderId }
+            timeout: paymentWindow
+            output:
+              as: ${ .[0] }
+      catch:
+        errors:
+          with: { type: https://open-workflow-specification.org/spec/1.0.0/errors/timeout }
+        do:
+          - markUnpaid:
+              set: { status: unpaid }
+
+  - checkSettlement:
+      switch:
+        - settled:
+            when: ${ .status == "settled" }
+            then: ship
+        - default:
+            then: releaseStock
+
+  - releaseStock:
+      do:
+        - releaseEach:
+            for:
+              each: reservationId
+              in: ${ $context.reservations }
+            do:
+              - deleteReservation:
+                  call: http
+                  with:
+                    method: delete
+                    endpoint:
+                      uri: https://stock.example.com/v1/reservations/{reservationId}
+                      authentication: { use: stockApi }
+                  input:
+                    from: '${ { reservationId: $reservationId } }'
+                  timeout: external
+        - announceRejection:
+            emit:
+              event:
+                with:
+                  source: https://shop.example.com/orders
+                  type: com.example.orders.rejected.v1
+                  subject: ${ $context.order.orderId }
+                  data:
+                    orderId: ${ $context.order.orderId }
+                    reason: payment-not-settled
+        - rejectOrder:
+            raise:
+              error: orderRejected
+
+  - ship:
+      fork:
+        compete: false
+        branches:
+          - createShipment:
+              run:
+                workflow:
+                  namespace: logistics
+                  name: create-shipment
+                  version: '2.1.0'
+                  input:
+                    orderId: ${ $context.order.orderId }
+                    lines: ${ $context.order.lines }
+              timeout: { after: { minutes: 10 } }
+          - notifyCustomer:
+              call: http
+              with:
+                method: post
+                endpoint: https://notify.example.com/v1/messages
+                body:
+                  customerId: ${ $context.order.customerId }
+                  template: order-shipped
+                  orderId: ${ $context.order.orderId }
+              timeout: external
+      output:
+        as: '${ { shipment: .[0], notification: .[1] } }'
+      export:
+        as: '${ $context + { shipmentId: .shipment.id } }'
+
+  - announceFulfilment:
+      emit:
+        event:
+          with:
+            source: https://shop.example.com/orders
+            type: com.example.orders.fulfilled.v1
+            subject: ${ $context.order.orderId }
+            data:
+              orderId: ${ $context.order.orderId }
+              shipmentId: ${ $context.shipmentId }
+      then: end
+
+timeout:
+  after: { hours: 30 }
+
+output:
+  schema:
+    format: json
+    document:
+      type: object
+      required: [ orderId, shipmentId ]
+      properties:
+        orderId: { type: string }
+        shipmentId: { type: string }
+  as: '${ { orderId: $context.order.orderId, shipmentId: $context.shipmentId } }'

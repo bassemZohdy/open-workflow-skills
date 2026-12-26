@@ -1,0 +1,245 @@
+# Example: delegate a research brief to an A2A agent, poll until done, hand agent questions to a human,
+# validate the structured artifact, and cancel abandoned tasks.
+document:
+  dsl: '1.0.3'
+  namespace: research
+  name: agent-research-brief
+  version: '1.0.0'
+  title: Agent research brief
+  summary: |
+    ## Purpose
+    Send a research brief to the market-research agent (A2A), supervise the task, answer its questions through a human,
+    and return a validated summary with sources.
+    ## Trigger
+    Request with `brief` and `requesterId`.
+    ## Consumes
+    - `com.example.approvals.decided.v1` (human answers to agent questions)
+    ## Emits
+    - `com.example.approvals.requested.v1`
+    ## Requires
+    - secret `researchAgentToken` (bearer) accepted by the agent's security scheme
+
+input:
+  schema:
+    format: json
+    document:
+      type: object
+      required: [ brief, requesterId ]
+      properties:
+        brief: { type: string, minLength: 10 }
+        requesterId: { type: string }
+
+use:
+  secrets: [ researchAgentToken ]
+  authentications:
+    researchAgent:
+      bearer:
+        use: researchAgentToken
+  retries:
+    transient:
+      delay: { seconds: 2 }
+      backoff: { exponential: {} }
+      jitter: { from: { milliseconds: 100 }, to: { milliseconds: 600 } }
+      limit: { attempt: { count: 3 }, duration: { minutes: 2 } }
+  timeouts:
+    rpc: { after: { seconds: 30 } }
+    humanAnswer: { after: { hours: 8 } }
+  errors:
+    agentTaskFailed:
+      type: https://example.com/errors/agent-task-failed
+      status: 502
+      title: Research agent could not complete the task
+    agentTaskAbandoned:
+      type: https://example.com/errors/agent-task-abandoned
+      status: 504
+      title: Research agent task exceeded the polling budget
+
+do:
+  - initialise:
+      set:
+        brief: ${ .brief }
+        requesterId: ${ .requesterId }
+      export:
+        as: '${ $context + { brief: .brief, requesterId: .requesterId, polls: 0, questions: 0 } }'
+
+  - startAgentTask:
+      try:
+        - sendBrief:
+            call: a2a
+            with:
+              method: message/send
+              agentCard:
+                endpoint:
+                  uri: https://research-agent.example.com/.well-known/agent-card.json
+                  authentication: { use: researchAgent }
+              parameters:
+                message:
+                  messageId: '${ $workflow.id + ":sendBrief" }'
+                  parts:
+                    - kind: text
+                      text: ${ "Research brief:\n" + $context.brief + "\nReturn a data part matching { summary, findings[], sources[] }." }
+                configuration:
+                  blocking: false
+                  acceptedOutputModes: [ application/json, text/plain ]
+            timeout: rpc
+            output:
+              as: >-
+                '${ { resultKind: (if .kind == "message" or ((.status // null) == null and (.messageId // null) != null) then "message" else "task" end),
+                     id: (.id // null), contextId: (.contextId // null), state: (.status.state // null),
+                     message: ., artifacts: (.artifacts // (if .kind == "message" then [{ parts: .parts }] else [] end)) } }'
+            export:
+              as: '${ $context + { agentTask: . } }'
+      catch:
+        errors:
+          with: { type: https://open-workflow-specification.org/spec/1.0.0/errors/runtime }
+        when: ${ $error.status >= 500 }
+        retry: transient
+
+  - routeInitialAgentResult:
+      switch:
+        - immediateMessage:
+            when: ${ $context.agentTask.resultKind == "message" }
+            then: collectResult
+        - default:
+            then: pollAgentTask
+
+  - pollAgentTask:
+      call: a2a
+      with:
+        method: tasks/get
+        agentCard:
+          endpoint:
+            uri: https://research-agent.example.com/.well-known/agent-card.json
+            authentication: { use: researchAgent }
+        parameters:
+          id: ${ $context.agentTask.id }
+          historyLength: 0
+      timeout: rpc
+      export:
+        as: '${ $context + { agentTask: { id: .id, contextId: .contextId, state: .status.state, question: (.status.message // null), artifacts: (.artifacts // []) }, polls: ($context.polls + 1) } }'
+
+  - routeOnState:
+      switch:
+        - completed:
+            when: ${ .status.state == "completed" }
+            then: collectResult
+        - needsInput:
+            when: ${ .status.state == "input-required" }
+            then: askHuman
+        - terminal:
+            when: ${ .status.state == "failed" or .status.state == "rejected" or .status.state == "canceled" or .status.state == "auth-required" }
+            then: failTask
+        - budgetExhausted:
+            when: ${ $context.polls >= 90 }
+            then: cancelTask
+        - default:
+            then: waitBeforePoll
+
+  - waitBeforePoll:
+      wait: { seconds: 20 }
+      then: pollAgentTask
+
+  - askHuman:
+      do:
+        - countQuestion:
+            set:
+              questions: ${ $context.questions + 1 }
+              requestId: '${ $workflow.id + ":question:" + ($context.questions + 1 | tostring) }'
+            export:
+              as: '${ $context + { questions: .questions, requestId: .requestId } }'
+        - requestAnswer:
+            emit:
+              event:
+                with:
+                  source: https://example.com/workflows/agent-research-brief
+                  type: com.example.approvals.requested.v1
+                  subject: ${ $context.requestId }
+                  data:
+                    requestId: ${ $context.requestId }
+                    kind: agent-question
+                    assigneeId: ${ $context.requesterId }
+                    payload:
+                      question: ${ [ $context.agentTask.question.parts[]? | select(.kind == "text") | .text ] | join("\n") }
+        - awaitAnswer:
+            listen:
+              to:
+                one:
+                  with:
+                    type: com.example.approvals.decided.v1
+                  correlate:
+                    requestId:
+                      from: ${ .requestId }
+                      expect: ${ $context.requestId }
+            timeout: humanAnswer
+            output:
+              as: ${ .[0].comment }
+        - resumeAgent:
+            call: a2a
+            with:
+              method: message/send
+              agentCard:
+                endpoint:
+                  uri: https://research-agent.example.com/.well-known/agent-card.json
+                  authentication: { use: researchAgent }
+              parameters:
+                message:
+                  messageId: '${ $workflow.id + ":answer:" + ($context.questions | tostring) }'
+                  taskId: ${ $context.agentTask.id }
+                  contextId: ${ $context.agentTask.contextId }
+                  parts:
+                    - kind: text
+                      text: ${ . }
+                configuration:
+                  blocking: false
+            timeout: rpc
+      then: waitBeforePoll
+
+  - cancelTask:
+      do:
+        - sendCancel:
+            call: a2a
+            with:
+              method: tasks/cancel
+              agentCard:
+                endpoint:
+                  uri: https://research-agent.example.com/.well-known/agent-card.json
+                  authentication: { use: researchAgent }
+              parameters:
+                id: ${ $context.agentTask.id }
+            timeout: rpc
+        - abandon:
+            raise:
+              error: agentTaskAbandoned
+
+  - failTask:
+      raise:
+        error: agentTaskFailed
+
+  - collectResult:
+      set:
+        result: ${ [ $context.agentTask.artifacts[].parts[] | select(.kind == "data") | .data ] | first }
+      output:
+        as: ${ .result }
+        schema:
+          format: json
+          document:
+            type: object
+            required: [ summary, findings, sources ]
+            properties:
+              summary: { type: string }
+              findings: { type: array, items: { type: string } }
+              sources: { type: array, items: { type: string, format: uri } }
+      export:
+        as: '${ $context + { result: . } }'
+      then: end
+
+timeout:
+  after: { hours: 12 }
+
+output:
+  as: >-
+    ${ { summary: $context.result.summary,
+         findings: $context.result.findings,
+         sources: $context.result.sources,
+         agentTaskId: $context.agentTask.id,
+         humanQuestions: $context.questions } }

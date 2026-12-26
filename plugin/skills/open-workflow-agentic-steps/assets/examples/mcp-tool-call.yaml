@@ -1,0 +1,293 @@
+# Example: MCP tools wrapped as reusable functions (HTTP transport with OAuth2, stdio transport with a secret),
+# resource read, isError handling, and a human gate before a write tool.
+document:
+  dsl: '1.0.3'
+  namespace: support
+  name: ticket-triage-with-mcp
+  version: '1.0.0'
+  title: Ticket triage with MCP tools
+  summary: |
+    ## Purpose
+    Search the knowledge base through an MCP server, read the refund policy resource, and post a triage note to Slack.
+    The Slack post is a write action and waits for a human gate.
+    ## Trigger
+    Request with `ticket`.
+    ## Consumes
+    - `com.example.approvals.decided.v1`
+    ## Emits
+    - `com.example.approvals.requested.v1`, `com.example.tickets.triaged.v1`
+    ## Requires
+    - secret `kbMcpOAuth2` (OAuth2 client configuration for the knowledge-base MCP server)
+    - secret `slackToken` for the Slack MCP server (stdio)
+    - runtime allowlist for `npx slack-mcp-server@1.4.2`
+
+input:
+  schema:
+    format: json
+    document:
+      type: object
+      required: [ ticket ]
+      properties:
+        ticket:
+          type: object
+          required: [ id, subject, body, channelId ]
+          properties:
+            id: { type: string }
+            subject: { type: string }
+            body: { type: string }
+            channelId: { type: string }
+
+use:
+  secrets: [ kbMcpOAuth2, slackToken ]
+  authentications:
+    kbMcp:
+      oauth2:
+        use: kbMcpOAuth2
+  timeouts:
+    tool: { after: { seconds: 30 } }
+    gate: { after: { hours: 4 } }
+  errors:
+    toolFailed:
+      type: https://example.com/errors/tool-failed
+      status: 502
+      title: MCP tool reported an error
+    approvalExpired:
+      type: https://example.com/errors/approval-expired
+      status: 408
+      title: Approval window expired
+  functions:
+    searchKnowledgeBase:
+      input:
+        schema:
+          format: json
+          document:
+            type: object
+            required: [ query ]
+            properties:
+              query: { type: string }
+              limit: { type: integer, minimum: 1, maximum: 20, default: 5 }
+      call: mcp
+      with:
+        protocolVersion: '2025-06-18'
+        method: tools/call
+        parameters:
+          name: search_articles
+          arguments:
+            query: ${ .query }
+            limit: ${ .limit // 5 }
+        transport:
+          http:
+            endpoint:
+              uri: https://kb-mcp.example.com/mcp
+              authentication: { use: kbMcp }
+        client: { name: ticket-triage-workflow, version: '1.0.0' }
+        timeout: { seconds: 20 }
+      output:
+        as: >-
+          ${ { ok: ((.isError // false) | not),
+               articles: (.structuredContent.articles // []),
+               error: (if .isError then ([ .content[] | select(.type == "text") | .text ] | join("\n")) else null end) } }
+    readPolicy:
+      call: mcp
+      with:
+        protocolVersion: '2025-06-18'
+        method: resources/read
+        parameters:
+          uri: ${ .uri }
+        transport:
+          http:
+            endpoint:
+              uri: https://kb-mcp.example.com/mcp
+              authentication: { use: kbMcp }
+        timeout: { seconds: 10 }
+      output:
+        as: '${ [ .contents[] | select(.text != null) | .text ] | join("\n") }'
+    postToSlack:
+      input:
+        schema:
+          format: json
+          document:
+            type: object
+            required: [ channelId, text ]
+            properties:
+              channelId: { type: string }
+              text: { type: string, maxLength: 4000 }
+        from: '${ . + { token: $secrets.slackToken } }'
+      call: mcp
+      with:
+        protocolVersion: '2025-06-18'
+        method: tools/call
+        parameters:
+          name: conversations_add_message
+          arguments:
+            channel_id: ${ .channelId }
+            payload: ${ .text }
+            content_type: text/markdown
+        transport:
+          stdio:
+            command: npx
+            arguments: [ 'slack-mcp-server@1.4.2', --transport, stdio ]
+            environment:
+              SLACK_MCP_XOXP_TOKEN: ${ .token }
+        client: { name: ticket-triage-workflow, version: '1.0.0' }
+        timeout: { seconds: 20 }
+      output:
+        as: '${ { ok: ((.isError // false) | not) } }'
+
+do:
+  - initialise:
+      set:
+        ticket: ${ .ticket }
+      export:
+        as: '${ $context + { ticket: .ticket, requestId: ($workflow.id + ":postGate") } }'
+
+  - gatherContext:
+      fork:
+        compete: false
+        branches:
+          - search:
+              call: searchKnowledgeBase
+              with:
+                query: ${ $context.ticket.subject }
+                limit: 5
+              timeout: tool
+          - policy:
+              call: readPolicy
+              with:
+                uri: docs://policies/refunds.md
+              timeout: tool
+      output:
+        as: '${ { search: .[0], policy: .[1] } }'
+
+  - checkSearch:
+      switch:
+        - failed:
+            when: ${ .search.ok | not }
+            then: raiseToolError
+        - default:
+            then: draftNote
+
+  - raiseToolError:
+      raise:
+        error: toolFailed
+
+  - draftNote:
+      set:
+        note: >-
+          ${ "Ticket \($context.ticket.id): \($context.ticket.subject)\nTop articles: "
+             + ([ .search.articles[] | .title ] | join(", "))
+             + "\nPolicy excerpt: " + (.policy | .[0:200]) }
+      export:
+        as: '${ $context + { note: .note } }'
+
+  - requestPostApproval:
+      emit:
+        event:
+          with:
+            source: https://example.com/workflows/ticket-triage
+            type: com.example.approvals.requested.v1
+            subject: ${ $context.requestId }
+            data:
+              requestId: ${ $context.requestId }
+              kind: post-to-channel
+              payload:
+                channelId: ${ $context.ticket.channelId }
+                text: ${ $context.note }
+
+  - awaitPostApproval:
+      try:
+        - listenPostApproval:
+            listen:
+              to:
+                one:
+                  with:
+                    type: com.example.approvals.decided.v1
+                  correlate:
+                    requestId:
+                      from: ${ .requestId }
+                      expect: ${ $context.requestId }
+            timeout: gate
+            output:
+              as: ${ .[0] }
+              schema:
+                format: json
+                document:
+                  type: object
+                  required: [ requestId, decision, decidedBy, decidedAt ]
+                  properties:
+                    requestId: { type: string }
+                    decision: { type: string, enum: [ approve, reject, needs-changes ] }
+                    decidedBy: { type: string }
+                    decidedAt: { type: string }
+                    comment: { type: string }
+                    edits: { type: object }
+            export:
+              as: '${ $context + { approval: . } }'
+      catch:
+        errors:
+          with: { type: https://open-workflow-specification.org/spec/1.0.0/errors/timeout }
+        do:
+          - recordPostApprovalExpiry:
+              emit:
+                event:
+                  with:
+                    source: https://example.com/workflows/ticket-triage
+                    type: com.example.approvals.expired.v1
+                    subject: ${ $context.requestId }
+                    data:
+                      requestId: ${ $context.requestId }
+                      kind: post-to-channel
+          - endPostApproval:
+              raise:
+                error: approvalExpired
+
+  - recordPostDecision:
+      emit:
+        event:
+          with:
+            source: https://example.com/workflows/ticket-triage
+            type: com.example.approvals.audit.v1
+            subject: ${ $context.requestId }
+            data:
+              requestId: ${ $context.requestId }
+              decision: ${ $context.approval.decision }
+              decidedBy: ${ $context.approval.decidedBy }
+              decidedAt: ${ $context.approval.decidedAt }
+      then: decidePost
+
+  - decidePost:
+      switch:
+        - approved:
+            when: ${ $context.approval.decision == "approve" }
+            then: postNote
+        - default:
+            then: finish
+
+  - postNote:
+      call: postToSlack
+      with:
+        channelId: ${ $context.ticket.channelId }
+        text: ${ $context.note }
+      timeout: tool
+      export:
+        as: '${ $context + { posted: .ok } }'
+
+  - finish:
+      emit:
+        event:
+          with:
+            source: https://example.com/workflows/ticket-triage
+            type: com.example.tickets.triaged.v1
+            subject: ${ $context.ticket.id }
+            data:
+              ticketId: ${ $context.ticket.id }
+              posted: ${ $context.posted // false }
+              decision: ${ $context.approval.decision }
+              decidedBy: ${ $context.approval.decidedBy }
+      then: end
+
+timeout:
+  after: { hours: 6 }
+
+output:
+  as: '${ { ticketId: $context.ticket.id, note: $context.note, posted: ($context.posted // false), decision: $context.approval.decision, decidedBy: $context.approval.decidedBy } }'

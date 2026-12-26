@@ -1,0 +1,4 @@
+interface:
+  display_name: "Open Workflow DSL"
+  short_description: "Write and validate OWS workflow definitions"
+  default_prompt: "Use $open-workflow-dsl to create or review this Open Workflow Specification workflow and validate it."

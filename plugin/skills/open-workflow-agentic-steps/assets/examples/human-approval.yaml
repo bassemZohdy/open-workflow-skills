@@ -1,0 +1,261 @@
+# Example: expense claim approval with a human approver, reminders, escalation, and audit events.
+# Pattern: request (http task creation + event) -> listen with correlation and timeout -> switch on decision.
+document:
+  dsl: '1.0.3'
+  namespace: finance
+  name: expense-claim-approval
+  version: '1.0.0'
+  title: Expense claim approval
+  summary: |
+    ## Purpose
+    Route an expense claim to the claimant's line manager, wait for a decision, remind twice, escalate once, and record the outcome.
+    ## Trigger
+    Request with the claim payload (see `input.schema`).
+    ## Emits
+    - `com.example.approvals.requested.v1`, `com.example.approvals.reminded.v1`, `com.example.approvals.escalated.v1`
+    - `com.example.expense-claims.approved.v1`, `com.example.expense-claims.rejected.v1`
+    ## Consumes
+    - `com.example.approvals.decided.v1` correlated on `data.requestId`
+    ## Requires
+    - secret `taskServiceToken` (bearer) for the task service API
+
+input:
+  schema:
+    format: json
+    document:
+      type: object
+      required: [ claim ]
+      properties:
+        claim:
+          type: object
+          required: [ id, claimantId, managerId, amount, currency ]
+          properties:
+            id: { type: string }
+            claimantId: { type: string }
+            managerId: { type: string }
+            amount: { type: number, minimum: 0 }
+            currency: { type: string }
+            description: { type: string }
+
+use:
+  secrets: [ taskServiceToken ]
+  authentications:
+    taskService:
+      bearer:
+        use: taskServiceToken
+  timeouts:
+    approvalWindow: { after: { hours: 24 } }
+    api: { after: { seconds: 15 } }
+  errors:
+    approvalRejected:
+      type: https://example.com/errors/approval-rejected
+      status: 409
+      title: Claim rejected by approver
+
+do:
+  - initialise:
+      set:
+        requestId: '${ $workflow.id + ":approveClaim" }'
+        claim: ${ .claim }
+      export:
+        as: '${ $context + { requestId: .requestId, claim: .claim, remindersSent: 0 } }'
+
+  - createHumanTask:
+      call: http
+      with:
+        method: post
+        endpoint:
+          uri: https://tasks.example.com/api/v1/tasks
+          authentication: { use: taskService }
+        headers:
+          Idempotency-Key: ${ $context.requestId }
+        body:
+          externalId: ${ $context.requestId }
+          title: ${ "Approve expense claim \($context.claim.id) (\($context.claim.amount) \($context.claim.currency))" }
+          assigneeId: ${ $context.claim.managerId }
+          form:
+            schemaRef: expense-approval-v1
+            data: ${ $context.claim }
+          dueAt: ${ ($workflow.startedAt.epoch.seconds + 86400) | todate }
+      timeout: api
+      export:
+        as: '${ $context + { humanTaskId: .id } }'
+
+  - announceRequest:
+      emit:
+        event:
+          with:
+            source: https://example.com/workflows/expense-claim-approval
+            type: com.example.approvals.requested.v1
+            subject: ${ $context.requestId }
+            data:
+              requestId: ${ $context.requestId }
+              humanTaskId: ${ $context.humanTaskId }
+              kind: expense-claim
+              assigneeId: ${ $context.claim.managerId }
+
+  - awaitDecision:
+      try:
+        - listenForDecision:
+            listen:
+              to:
+                one:
+                  with:
+                    type: com.example.approvals.decided.v1
+                  correlate:
+                    requestId:
+                      from: ${ .requestId }
+                      expect: ${ $context.requestId }
+            timeout: approvalWindow
+            output:
+              as: ${ .[0] }
+              schema:
+                format: json
+                document:
+                  type: object
+                  required: [ requestId, decision, decidedBy, decidedAt ]
+                  properties:
+                    requestId: { type: string }
+                    decision: { type: string, enum: [ approve, reject, needs-changes ] }
+                    comment: { type: string }
+                    decidedBy: { type: string }
+                    decidedAt: { type: string }
+            export:
+              as: '${ $context + { decision: . } }'
+      catch:
+        errors:
+          with: { type: https://open-workflow-specification.org/spec/1.0.0/errors/timeout }
+        do:
+          - countReminder:
+              set:
+                remindersSent: ${ $context.remindersSent + 1 }
+              export:
+                as: '${ $context + { remindersSent: .remindersSent } }'
+          - chooseFollowUp:
+              switch:
+                - remind:
+                    when: ${ $context.remindersSent <= 2 }
+                    then: sendReminder
+                - default:
+                    then: escalate
+          - sendReminder:
+              emit:
+                event:
+                  with:
+                    source: https://example.com/workflows/expense-claim-approval
+                    type: com.example.approvals.reminded.v1
+                    subject: ${ $context.requestId }
+                    data:
+                      requestId: ${ $context.requestId }
+                      attempt: ${ $context.remindersSent }
+          - escalate:
+              call: http
+              with:
+                method: post
+                endpoint:
+                  uri: https://tasks.example.com/api/v1/tasks/{humanTaskId}/reassign
+                  authentication: { use: taskService }
+                body:
+                  reason: approval-overdue
+                  escalate: true
+              input:
+                from: '${ { humanTaskId: $context.humanTaskId } }'
+              timeout: api
+          - announceEscalation:
+              emit:
+                event:
+                  with:
+                    source: https://example.com/workflows/expense-claim-approval
+                    type: com.example.approvals.escalated.v1
+                    subject: ${ $context.requestId }
+                    data:
+                      requestId: ${ $context.requestId }
+
+  - applyDecision:
+      switch:
+        - timedOut:
+            when: ${ ($context.decision // null) == null }
+            then: routeAfterTimeout
+        - approved:
+            when: ${ $context.decision.decision == "approve" }
+            then: recordApproval
+        - needsChanges:
+            when: ${ $context.decision.decision == "needs-changes" }
+            then: returnForChanges
+        - default:
+            then: recordRejection
+
+  - recordApproval:
+      emit:
+        event:
+          with:
+            source: https://example.com/workflows/expense-claim-approval
+            type: com.example.expense-claims.approved.v1
+            subject: ${ $context.claim.id }
+            data:
+              claimId: ${ $context.claim.id }
+              approvedBy: ${ $context.decision.decidedBy }
+              decidedAt: ${ $context.decision.decidedAt }
+      then: end
+
+  - returnForChanges:
+      set:
+        status: needs-changes
+        comment: ${ $context.decision.comment }
+      then: end
+
+  - recordRejection:
+      do:
+        - announceRejection:
+            emit:
+              event:
+                with:
+                  source: https://example.com/workflows/expense-claim-approval
+                  type: com.example.expense-claims.rejected.v1
+                  subject: ${ $context.claim.id }
+                  data:
+                    claimId: ${ $context.claim.id }
+                    rejectedBy: ${ $context.decision.decidedBy }
+                    comment: ${ $context.decision.comment }
+        - failClaim:
+            raise:
+              error: approvalRejected
+
+  - routeAfterTimeout:
+      switch:
+        - reminderBudgetAvailable:
+            when: ${ $context.remindersSent <= 2 }
+            then: awaitDecision
+        - default:
+            then: terminalEscalation
+
+  - terminalEscalation:
+      emit:
+        event:
+          with:
+            source: https://example.com/workflows/expense-claim-approval
+            type: com.example.approvals.expired.v1
+            subject: ${ $context.requestId }
+            data:
+              requestId: ${ $context.requestId }
+              humanTaskId: ${ $context.humanTaskId }
+              outcome: escalation-timeout
+      then: end
+
+timeout:
+  after: { days: 5 }
+
+output:
+  schema:
+    format: json
+    document:
+      type: object
+      required: [ claimId, status ]
+      properties:
+        claimId: { type: string }
+        status: { type: string, enum: [ approved, needs-changes, expired ] }
+        decidedBy: { type: string }
+  as: >-
+    ${ { claimId: $context.claim.id,
+         status: (if ($context.decision // null) == null then "expired" elif $context.decision.decision == "approve" then "approved" else "needs-changes" end),
+         decidedBy: ($context.decision.decidedBy // "system:timeout") } }

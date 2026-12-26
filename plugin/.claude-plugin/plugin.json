@@ -1,0 +1,15 @@
+{
+  "name": "open-workflow-skills",
+  "version": "0.1.0",
+  "description": "Skills for writing, reviewing, and validating Open Workflow Specification (OWS) 1.0.3 workflows, including human, agent, MCP, and LLM steps.",
+  "author": {
+    "name": "Bassem Zohdy"
+  },
+  "license": "Apache-2.0",
+  "keywords": [
+    "skills",
+    "workflow",
+    "open-workflow-specification",
+    "ows"
+  ]
+}

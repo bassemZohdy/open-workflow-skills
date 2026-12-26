@@ -1,0 +1,289 @@
+# Example: multi-agent content pipeline. Writer agent drafts (blocking A2A call), fact-check agent and an MCP
+# style linter run in parallel, an evaluator switch loops with a cap, a human signs off, then a subflow publishes.
+document:
+  dsl: '1.0.3'
+  namespace: content
+  name: article-pipeline
+  version: '1.0.0'
+  title: Multi-agent article pipeline
+  summary: |
+    ## Purpose
+    Produce a fact-checked, style-compliant article from a topic brief with bounded agent iterations and human sign-off.
+    ## Trigger
+    Request with `topic` and `audience`.
+    ## Consumes
+    - `com.example.approvals.decided.v1`
+    ## Emits
+    - `com.example.approvals.requested.v1`
+    ## Requires
+    - secrets `writerAgentToken`, `factCheckAgentToken`, `styleMcpToken`
+    - subflow `content/publish-article` version 1.x
+
+input:
+  schema:
+    format: json
+    document:
+      type: object
+      required: [ topic, audience ]
+      properties:
+        topic: { type: string }
+        audience: { type: string }
+        maxIterations: { type: integer, minimum: 1, maximum: 5, default: 3 }
+
+use:
+  secrets: [ writerAgentToken, factCheckAgentToken, styleMcpToken ]
+  authentications:
+    writerAgent: { bearer: { use: writerAgentToken } }
+    factCheckAgent: { bearer: { use: factCheckAgentToken } }
+    styleMcp: { bearer: { use: styleMcpToken } }
+  timeouts:
+    agentCall: { after: { minutes: 5 } }
+    tool: { after: { seconds: 30 } }
+    signOff: { after: { hours: 24 } }
+  retries:
+    transient:
+      delay: { seconds: 3 }
+      backoff: { exponential: {} }
+      limit: { attempt: { count: 3 } }
+  errors:
+    notApproved:
+      type: https://example.com/errors/article-not-approved
+      status: 409
+      title: Article was not approved for publication
+    approvalExpired:
+      type: https://example.com/errors/approval-expired
+      status: 408
+      title: Sign-off window expired
+  functions:
+    lintStyle:
+      call: mcp
+      with:
+        protocolVersion: '2025-06-18'
+        method: tools/call
+        parameters:
+          name: lint_style
+          arguments:
+            text: ${ .text }
+            guide: house-style-v3
+        transport:
+          http:
+            endpoint:
+              uri: https://style-mcp.example.com/mcp
+              authentication: { use: styleMcp }
+        timeout: { seconds: 25 }
+      output:
+        as: '${ { ok: ((.isError // false) | not), issues: (.structuredContent.issues // []) } }'
+
+do:
+  - initialise:
+      set:
+        topic: ${ .topic }
+        audience: ${ .audience }
+        maxIterations: ${ .maxIterations // 3 }
+      export:
+        as: '${ $context + { topic: .topic, audience: .audience, maxIterations: .maxIterations, iteration: 0, feedback: [] } }'
+
+  - draft:
+      try:
+        - askWriter:
+            call: a2a
+            with:
+              method: message/send
+              agentCard:
+                endpoint:
+                  uri: https://writer-agent.example.com/.well-known/agent-card.json
+                  authentication: { use: writerAgent }
+              parameters:
+                message:
+                  messageId: '${ $workflow.id + ":draft:" + ($context.iteration | tostring) }'
+                  contextId: ${ $context.writerContextId }
+                  parts:
+                    - kind: data
+                      data:
+                        topic: ${ $context.topic }
+                        audience: ${ $context.audience }
+                        previousFeedback: ${ $context.feedback }
+                configuration:
+                  blocking: true
+                  acceptedOutputModes: [ application/json ]
+            timeout: agentCall
+            output:
+              as: >-
+                ${ { contextId: .contextId,
+                     state: (.status.state // "completed"),
+                     article: ([ (.artifacts // [])[].parts[]?, (.parts // [])[] ] | map(select(.kind == "data")) | first | .data) } }
+              schema:
+                format: json
+                document:
+                  type: object
+                  required: [ article ]
+                  properties:
+                    article:
+                      type: object
+                      required: [ title, body ]
+                      properties:
+                        title: { type: string }
+                        body: { type: string }
+            export:
+              as: '${ $context + { writerContextId: .contextId, article: .article, iteration: ($context.iteration + 1) } }'
+      catch:
+        errors:
+          with: { type: https://open-workflow-specification.org/spec/1.0.0/errors/runtime }
+        when: ${ $error.status >= 500 }
+        retry: transient
+
+  - review:
+      fork:
+        compete: false
+        branches:
+          - factCheck:
+              call: a2a
+              with:
+                method: message/send
+                agentCard:
+                  endpoint:
+                    uri: https://factcheck-agent.example.com/.well-known/agent-card.json
+                    authentication: { use: factCheckAgent }
+                parameters:
+                  message:
+                    messageId: '${ $workflow.id + ":factcheck:" + ($context.iteration | tostring) }'
+                    parts:
+                      - kind: data
+                        data:
+                          article: ${ $context.article }
+                  configuration:
+                    blocking: true
+                    acceptedOutputModes: [ application/json ]
+              timeout: agentCall
+              output:
+                as: '${ [ (.artifacts // [])[].parts[]?, (.parts // [])[] ] | map(select(.kind == "data")) | first | .data }'
+                schema:
+                  format: json
+                  document:
+                    type: object
+                    required: [ score, issues ]
+                    properties:
+                      score: { type: number, minimum: 0, maximum: 1 }
+                      issues: { type: array, items: { type: string } }
+          - style:
+              call: lintStyle
+              with:
+                text: ${ $context.article.body }
+              timeout: tool
+      output:
+        as: '${ { factCheck: .[0], style: .[1] } }'
+      export:
+        as: '${ $context + { feedback: (.factCheck.issues + (.style.issues // [])) } }'
+
+  - evaluate:
+      switch:
+        - accepted:
+            when: ${ .factCheck.score >= 0.85 and .style.ok == true and (.style.issues | length) == 0 }
+            then: requestSignOff
+        - exhausted:
+            when: ${ $context.iteration >= $context.maxIterations }
+            then: requestSignOff
+        - default:
+            then: draft
+
+  - requestSignOff:
+      emit:
+        event:
+          with:
+            source: https://example.com/workflows/article-pipeline
+            type: com.example.approvals.requested.v1
+            subject: '${ $workflow.id + ":signOff" }'
+            data:
+              requestId: '${ $workflow.id + ":signOff" }'
+              kind: article-sign-off
+              payload:
+                article: ${ $context.article }
+                openFeedback: ${ $context.feedback }
+                iterations: ${ $context.iteration }
+
+  - awaitSignOff:
+      try:
+        - listenSignOff:
+            listen:
+              to:
+                one:
+                  with:
+                    type: com.example.approvals.decided.v1
+                  correlate:
+                    requestId:
+                      from: ${ .requestId }
+                      expect: '${ $workflow.id + ":signOff" }'
+            timeout: signOff
+            output:
+              as: ${ .[0] }
+              schema:
+                format: json
+                document:
+                  type: object
+                  required: [ requestId, decision, decidedBy, decidedAt ]
+                  properties:
+                    requestId: { type: string }
+                    decision: { type: string, enum: [ approve, reject, needs-changes ] }
+                    decidedBy: { type: string }
+                    decidedAt: { type: string }
+                    comment: { type: string }
+                    edits: { type: object }
+            export:
+              as: '${ $context + { approval: . } }'
+      catch:
+        errors:
+          with: { type: https://open-workflow-specification.org/spec/1.0.0/errors/timeout }
+        do:
+          - recordSignOffExpiry:
+              emit:
+                event:
+                  with:
+                    source: https://example.com/workflows/article-pipeline
+                    type: com.example.approvals.expired.v1
+                    subject: '${ $workflow.id + ":signOff" }'
+                    data: { requestId: '${ $workflow.id + ":signOff" }', kind: article-sign-off }
+          - endSignOff:
+              raise:
+                error: approvalExpired
+
+  - recordSignOffDecision:
+      emit:
+        event:
+          with:
+            source: https://example.com/workflows/article-pipeline
+            type: com.example.approvals.audit.v1
+            subject: '${ $workflow.id + ":signOff" }'
+            data:
+              requestId: '${ $workflow.id + ":signOff" }'
+              decision: ${ $context.approval.decision }
+              decidedBy: ${ $context.approval.decidedBy }
+              decidedAt: ${ $context.approval.decidedAt }
+      then: decide
+
+  - decide:
+      switch:
+        - approved:
+            when: ${ $context.approval.decision == "approve" }
+            then: publish
+        - default:
+            then: rejectArticle
+
+  - rejectArticle:
+      raise:
+        error: notApproved
+
+  - publish:
+      run:
+        workflow:
+          namespace: content
+          name: publish-article
+          version: '1.0.0'
+          input:
+            article: ${ $context.article }
+      timeout: { after: { minutes: 5 } }
+      output:
+        as: '${ { articleUrl: .url, iterations: $context.iteration } }'
+      then: end
+
+timeout:
+  after: { hours: 30 }

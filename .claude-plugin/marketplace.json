@@ -1,0 +1,16 @@
+{
+  "name": "open-workflow-skills",
+  "owner": {
+    "name": "Bassem Zohdy"
+  },
+  "metadata": {
+    "description": "Skills for writing, reviewing, and validating Open Workflow Specification (OWS) 1.0.3 workflows, including human, agent, MCP, and LLM steps."
+  },
+  "plugins": [
+    {
+      "name": "open-workflow-skills",
+      "source": "./plugin",
+      "description": "Skills for writing, reviewing, and validating Open Workflow Specification (OWS) 1.0.3 workflows, including human, agent, MCP, and LLM steps."
+    }
+  ]
+}

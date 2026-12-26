@@ -1,0 +1,4 @@
+interface:
+  display_name: "Open Workflow Agentic Steps"
+  short_description: "Model human, agent, tool, and LLM workflow steps"
+  default_prompt: "Use $open-workflow-agentic-steps to classify and model the human, A2A, MCP, and LLM steps of this workflow."

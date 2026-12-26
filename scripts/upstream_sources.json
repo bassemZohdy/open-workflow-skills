@@ -1,0 +1,137 @@
+{
+  "$comment": "External specs and images the skills name. 'python scripts/check_upstream.py --check-pins' confirms that each pin still appears in its files; without the option it also asks each source for news. Python packages and GitHub Actions are left to Dependabot.",
+  "reviewed": "2026-11-06",
+  "minReleaseAgeDays": 14,
+  "eolWarningDays": 120,
+  "sources": [
+    {
+      "id": "ows-dsl",
+      "title": "Open Workflow Specification DSL",
+      "kind": "github-release",
+      "repo": "open-workflow-specification/specification",
+      "includePrereleases": true,
+      "pinned": "1.0.3",
+      "pins": [
+        {
+          "file": "plugin/skills/open-workflow-dsl/assets/templates/workflow-skeleton.yaml",
+          "text": "dsl: '{pinned}'"
+        },
+        {
+          "file": "plugin/skills/open-workflow-dsl/scripts/validate_workflow.py",
+          "text": "schemas/{pinned}/workflow.yaml"
+        }
+      ],
+      "hashes": [
+        {
+          "file": "plugin/skills/open-workflow-dsl/assets/workflow.schema.yaml",
+          "sha256": "628f83fa5cf3473929bcc47f1541556ca6799d3f9d602b5928f264e4a7a76742",
+          "skipPrefix": "#"
+        }
+      ],
+      "affects": [
+        "open-workflow-dsl",
+        "open-workflow-agentic-steps"
+      ],
+      "notes": "Release-status decision (2026-11-06): GitHub marks v1.0.1 Latest and v1.0.2/v1.0.3 as pre-releases, but 1.0.3 is the published schema (open-workflow-specification.org/schemas/1.0.3) and the version the skills target, so prereleases are included. The bundled schema is that published file, not a main snapshot; main already uses 1.0.4 (unreleased)."
+    },
+    {
+      "id": "ows-schema-published",
+      "title": "OWS 1.0.3 published schema",
+      "kind": "url-hash",
+      "url": "https://open-workflow-specification.org/schemas/1.0.3/workflow.yaml",
+      "sha256": "628f83fa5cf3473929bcc47f1541556ca6799d3f9d602b5928f264e4a7a76742",
+      "skipPrefix": "#",
+      "affects": [
+        "open-workflow-dsl"
+      ],
+      "notes": "Must stay identical to the bundled open-workflow-dsl/assets/workflow.schema.yaml (ignoring its header comment)."
+    },
+    {
+      "id": "ows-dsl-reference",
+      "title": "OWS DSL reference (call: a2a / call: mcp definitions)",
+      "kind": "github-path",
+      "repo": "open-workflow-specification/specification",
+      "paths": [
+        "dsl-reference.md",
+        "schema/workflow.yaml"
+      ],
+      "affects": [
+        "open-workflow-dsl",
+        "open-workflow-agentic-steps"
+      ],
+      "notes": "Watch for a new a2a method enum (A2A 1.0 names), mcp protocolVersion default, or new task types (human/infer)."
+    },
+    {
+      "id": "mcp-spec",
+      "title": "Model Context Protocol specification revisions",
+      "kind": "github-dir-versions",
+      "repo": "modelcontextprotocol/modelcontextprotocol",
+      "path": "docs/specification",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+      "latestKnown": "2026-07-28",
+      "pins": [
+        {
+          "file": "plugin/skills/open-workflow-agentic-steps/references/mcp-calls.md",
+          "text": "Revision **`{latestKnown}`**"
+        }
+      ],
+      "affects": [
+        "open-workflow-agentic-steps"
+      ],
+      "notes": "OWS call: mcp defaults protocolVersion to 2025-06-18 and assumes the initialize handshake."
+    },
+    {
+      "id": "a2a-spec",
+      "title": "A2A protocol releases",
+      "kind": "github-release",
+      "repo": "a2aproject/A2A",
+      "latestKnown": "1.0.1",
+      "pins": [
+        {
+          "file": "plugin/skills/open-workflow-agentic-steps/references/a2a-calls.md",
+          "text": "A2A 1.0 (released 2026-03-12)"
+        }
+      ],
+      "affects": [
+        "open-workflow-agentic-steps"
+      ],
+      "notes": "OWS call: a2a still uses the A2A 0.3 method names."
+    },
+    {
+      "id": "agentskills-spec",
+      "title": "Agent Skills SKILL.md specification",
+      "kind": "github-path",
+      "repo": "agentskills/agentskills",
+      "paths": [
+        "docs/specification.mdx"
+      ],
+      "affects": [
+        "all skills",
+        "scripts/check_skill_structure.py"
+      ],
+      "notes": "Frontmatter limits are enforced by check_agentskills_limits."
+    }
+  ],
+  "links": {
+    "$comment": "External sources cited by the skills. The watch reports links that no longer resolve.",
+    "files": [
+      "plugin/skills/*/SKILL.md",
+      "plugin/skills/*/references/*.md",
+      "README.md",
+      "docs/*.md",
+      "plugin/skills/*/scripts/*.py"
+    ],
+    "ignore": [
+      "^https?://$",
+      "api[.]github[.]com/$",
+      "example\\.(com|org|net)",
+      "^https?://localhost",
+      "^https?://127\\.0\\.0\\.1",
+      "fake\\.com",
+      "petstore\\.swagger\\.io",
+      "api\\.openai\\.com/v1/",
+      "open-workflow-specification\\.org/spec/1\\.0\\.0/errors/",
+      "\\{"
+    ]
+  }
+}

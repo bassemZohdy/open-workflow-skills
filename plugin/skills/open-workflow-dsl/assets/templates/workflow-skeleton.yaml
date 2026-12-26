@@ -1,0 +1,106 @@
+# Open Workflow Specification 1.0.3 skeleton. Delete what you do not need; keep the order.
+document:
+  dsl: '1.0.3'
+  namespace: example            # kebab-case, max 63 chars
+  name: my-workflow             # kebab-case, max 63 chars
+  version: '0.1.0'              # quoted semver
+  title: My workflow
+  summary: |
+    ## Purpose
+    What business outcome this workflow delivers.
+    ## Trigger
+    Request | schedule | event `com.example.something.happened.v1`
+    ## Input / Output
+    See `input.schema` and `output.schema`.
+    ## Emits
+    - `com.example.my-workflow.completed.v1`
+    ## Requires
+    - secrets: `exampleApiToken`
+  tags:
+    owner: team-name
+
+input:
+  schema:
+    format: json
+    document:
+      type: object
+      required: [ id ]
+      properties:
+        id: { type: string }
+  # from: ${ .payload }         # optional narrowing of the raw input
+
+use:
+  secrets: [ exampleApiToken ]
+  authentications:
+    exampleApi:
+      bearer:
+        use: exampleApiToken
+  retries:
+    transient:
+      delay: { seconds: 2 }
+      backoff: { exponential: {} }
+      jitter: { from: { milliseconds: 100 }, to: { milliseconds: 500 } }
+      limit: { attempt: { count: 5 }, duration: { minutes: 5 } }
+  timeouts:
+    external: { after: { seconds: 30 } }
+  errors:
+    businessRuleViolated:
+      type: https://example.com/errors/business-rule-violated
+      status: 422
+      title: Business rule violated
+
+do:
+  - initialise:
+      set:
+        id: ${ .id }
+      export:
+        as: '${ $context + { id: .id } }'
+
+  - fetchSomething:
+      try:
+        - callExampleApi:
+            call: http
+            with:
+              method: get
+              endpoint:
+                uri: https://api.example.com/things/{id}
+                authentication: { use: exampleApi }
+            timeout: external
+      catch:
+        errors:
+          with: { type: https://open-workflow-specification.org/spec/1.0.0/errors/communication }
+        when: ${ $error.status >= 500 }
+        retry: transient
+
+  - decide:
+      switch:
+        - ok:
+            when: ${ .status == "active" }
+            then: finish
+        - default:
+            then: reject
+
+  - reject:
+      raise:
+        error: businessRuleViolated
+
+  - finish:
+      emit:
+        event:
+          with:
+            source: https://example.com/my-workflow
+            type: com.example.my-workflow.completed.v1
+            data: { id: '${ $context.id }' }
+      then: end
+
+timeout:
+  after: { hours: 1 }
+
+output:
+  schema:
+    format: json
+    document:
+      type: object
+      properties:
+        id: { type: string }
+  as: '${ { id: $context.id } }'
